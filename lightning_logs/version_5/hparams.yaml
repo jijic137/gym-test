@@ -1,0 +1,24 @@
+at_ks: !!python/tuple
+- 1
+- 5
+- 20
+bootstrap_metrics: true
+df_test_path: null
+dropout: 0.1
+hidden_channels: 128
+in_channels: 1000
+log_mces_metrics_on_early_stopping: false
+log_only_loss_at_stages: !!python/tuple
+- !!python/object/apply:builtins.getattr
+  - &id001 !!python/name:massspecgym.models.base.Stage ''
+  - TRAIN
+lr: 0.001
+myopic_mces_kwargs: null
+no_mces_metrics_at_stages: !!python/tuple
+- !!python/object/apply:builtins.getattr
+  - *id001
+  - VAL
+norm: null
+num_layers: 3
+out_channels: 4096
+weight_decay: 0.0

@@ -1,0 +1,22 @@
+dropout: 0.1
+hidden_dim: 128
+input_dim: !!python/object/apply:numpy.core.multiarray.scalar
+- !!python/object/apply:numpy.dtype
+  args:
+  - i8
+  - false
+  - true
+  state: !!python/tuple
+  - 3
+  - <
+  - null
+  - null
+  - null
+  - -1
+  - -1
+  - 0
+- !!binary |
+  egAAAAAAAAA=
+lr: 0.001
+num_layers: 3
+out_dim: 4096

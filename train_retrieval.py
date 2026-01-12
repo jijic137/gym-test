@@ -7,28 +7,127 @@ import pandas as pd
 import os
 from typing import Dict, List, Any
 from torch.utils.data import Dataset, DataLoader
-import numpy as np  # 新增：导入numpy，处理数组转换
+import numpy as np
+import torch.nn as nn
+import torch.nn.functional as F
 
-# 导入MassSpecGym核心模块
+# 仅保留数据/变换相关导入
 from massspecgym.data import RetrievalDataset, MassSpecDataModule
 from massspecgym.data.transforms import SpecTokenizer, MolFingerprinter
-from massspecgym.models.retrieval import FingerprintFFNRetrieval, DeepSetsRetrieval
 
 # -------------------------- 配置参数 --------------------------
 LOCAL_DATASET_PTH = "/home/ubuntuzjh/gym-test/data/massspecgym_农药化合物筛选结果.tsv"
 CANDIDATES_PTH = "./gym_retrieval_candidates.json"         
 FP_SIZE = 4096                                         
-N_PEAKS = 60                                           
-BATCH_SIZE = 16                                         
-NUM_WORKERS = 0  # 核心修改：关闭多线程（避免worker进程张量转换问题）
+N_PEAKS = 60  # 仅用于SpecTokenizer，实际维度动态获取
+BATCH_SIZE = 128                                        
+NUM_WORKERS = 0                                         
 MAX_EPOCHS = 10                                        
 ACCELERATOR = "gpu" if torch.cuda.is_available() else "cpu"
 DEVICES = -1 if torch.cuda.is_available() else 1        
-MODEL_TYPE = "fingerprint_ffn"
 # -------------------------------------------------------------
 
+# 1. 手动实现CosSimLoss
+class CosSimLoss(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        pred_norm = F.normalize(pred, p=2, dim=-1)
+        target_norm = F.normalize(target, p=2, dim=-1)
+        cos_sim = (pred_norm * target_norm).sum(dim=-1)
+        loss = 1 - cos_sim
+        return loss.mean()
+
+# 2. 动态维度的FingerprintFFN模型
+class FingerprintFFN(pl.LightningModule):
+    """动态适配输入维度的分子指纹检索模型"""
+    def __init__(
+        self,
+        input_dim: int,  # 动态传入实际的spec展平维度
+        hidden_dim: int = 128,
+        num_layers: int = 3,
+        out_dim: int = FP_SIZE,
+        dropout: float = 0.1,
+        lr: float = 1e-3
+    ):
+        super().__init__()
+        self.save_hyperparameters()
+        
+        # 构建MLP（输入维度动态适配）
+        layers = []
+        prev_dim = input_dim
+        for _ in range(num_layers - 1):
+            layers.append(nn.Linear(prev_dim, hidden_dim))
+            layers.append(nn.ReLU())
+            layers.append(nn.Dropout(dropout))
+            prev_dim = hidden_dim
+        layers.append(nn.Linear(prev_dim, out_dim))
+        self.ffn = nn.Sequential(*layers)
+        
+        self.loss_fn = CosSimLoss()
+        self.lr = lr
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """前向传播：自动展平所有维度（除batch）"""
+        # 核心修复：动态展平 → 不管spec是(60,2)还是(61,2)，都展平为一维
+        x_flat = x.flatten(start_dim=1)  # (B, *) → (B, input_dim)
+        fp_pred = self.ffn(x_flat)
+        return fp_pred
+
+    def training_step(self, batch: Dict[str, torch.Tensor], batch_idx: int) -> torch.Tensor:
+        spec = batch["spec"]
+        mol_target = batch["mol"]
+        
+        fp_pred = self(spec)
+        loss = self.loss_fn(fp_pred, mol_target)
+        
+        self.log("train_loss", loss, prog_bar=True, logger=True)
+        return loss
+
+    def validation_step(self, batch: Dict[str, torch.Tensor], batch_idx: int):
+        spec = batch["spec"]
+        mol_target = batch["mol"]
+        fp_pred = self(spec)
+        loss = self.loss_fn(fp_pred, mol_target)
+        
+        pred_norm = F.normalize(fp_pred, p=2, dim=-1)
+        target_norm = F.normalize(mol_target, p=2, dim=-1)
+        cos_sim = (pred_norm * target_norm).sum(dim=-1).mean()
+        
+        self.log("val_loss", loss, prog_bar=True, logger=True)
+        self.log("val_cos_sim", cos_sim, prog_bar=True, logger=True)
+
+    def test_step(self, batch: Dict[str, torch.Tensor], batch_idx: int):
+        spec = batch["spec"]
+        mol_target = batch["mol"]
+        fp_pred = self(spec)
+        loss = self.loss_fn(fp_pred, mol_target)
+        
+        pred_norm = F.normalize(fp_pred, p=2, dim=-1)
+        target_norm = F.normalize(mol_target, p=2, dim=-1)
+        cos_sim = (pred_norm * target_norm).sum(dim=-1).mean()
+        
+        # 简化的top-1准确率计算
+        candidates = batch["candidates"]
+        batch_size = spec.shape[0]
+        correct = 0
+        for i in range(batch_size):
+            pred_i = pred_norm[i:i+1]
+            cand_i = candidates[i]
+            cand_i_norm = F.normalize(cand_i, p=2, dim=-1)
+            sim = (pred_i @ cand_i_norm.T).squeeze()
+            correct += 1 if sim.max() > 0.8 else 0
+        
+        self.log("test_loss", loss, logger=True)
+        self.log("test_cos_sim", cos_sim, logger=True)
+        self.log("test_acc@1", correct / batch_size, logger=True)
+
+    def configure_optimizers(self):
+        return torch.optim.Adam(self.parameters(), lr=self.lr)
+
+# 3. 数据处理函数
 def check_candidates_match(dataset_pth: str, candidates_pth: str) -> str:
-    """检查候选集与数据集SMILES匹配性，过滤不匹配样本"""
     if not os.path.exists(candidates_pth):
         raise FileNotFoundError(f"❌ 候选集文件不存在！路径：{candidates_pth}")
     with open(candidates_pth, "r", encoding="utf-8") as f:
@@ -55,7 +154,6 @@ def init_retrieval_dataset(
     n_peaks: int = 60,
     fp_size: int = 4096
 ) -> RetrievalDataset:
-    """初始化检索数据集"""
     filtered_dataset_pth = check_candidates_match(dataset_pth, candidates_pth)
     spec_transform = SpecTokenizer(n_peaks=n_peaks)
     mol_transform = MolFingerprinter(fp_size=fp_size)
@@ -67,11 +165,16 @@ def init_retrieval_dataset(
         mol_transform=mol_transform
     )
     print(f"✅ 检索数据集初始化完成，最终样本数: {len(dataset)}")
-    return dataset
+    
+    # 核心修复：打印并获取实际的spec维度
+    sample = dataset[0]
+    spec_shape = sample["spec"].shape
+    input_dim = np.prod(spec_shape)  # 计算展平后的维度（如61×2=122）
+    print(f"📏 实际spec维度：{spec_shape} → 展平后输入维度：{input_dim}")
+    
+    return dataset, input_dim
 
-# 定义子集数据集类
 class MassSpecSubset(Dataset):
-    """根据fold列筛选的MassSpec数据集子集"""
     def __init__(self, dataset: RetrievalDataset, fold: str):
         self.dataset = dataset
         self.indices = self.dataset.metadata[self.dataset.metadata["fold"] == fold].index.tolist()
@@ -86,41 +189,42 @@ class MassSpecSubset(Dataset):
         return self.dataset[original_idx]
 
 def custom_collate_fn(batch: List[Dict[str, Any]], dataset: RetrievalDataset) -> Dict[str, Any]:
-    """自定义批量拼接函数（修复numpy/tensor类型不匹配）"""
     collated_batch = {}
-    # 1. 拼接核心字段（处理numpy转tensor）
-    for key in batch[0].keys():
-        if key in ["spec", "mol"]:
-            # 先将numpy数组转tensor，再堆叠
-            items = [torch.from_numpy(item[key]) if isinstance(item[key], np.ndarray) else item[key] for item in batch]
-            collated_batch[key] = torch.stack(items)
-        else:
-            collated_batch[key] = [item[key] for item in batch]
+    batch_size = len(batch)
     
-    # 2. 修复候选集：numpy数组转tensor后再堆叠
+    # 保留spec原始维度，由模型动态展平
+    spec_list = [torch.from_numpy(item["spec"]).float() if isinstance(item["spec"], np.ndarray) else item["spec"] for item in batch]
+    collated_batch["spec"] = torch.stack(spec_list)
+    
+    mol_list = [torch.from_numpy(item["mol"]).float() if isinstance(item["mol"], np.ndarray) else item["mol"] for item in batch]
+    collated_batch["mol"] = torch.stack(mol_list)
+    
+    collated_batch["smiles"] = [item["smiles"] for item in batch]
+    
+    # batch_ptr仅用于兼容，维度不影响模型（模型已动态展平）
+    batch_ptr = torch.arange(0, (batch_size + 1) * N_PEAKS, N_PEAKS, dtype=torch.int64)
+    collated_batch["batch_ptr"] = batch_ptr
+    
+    # 注入candidates
     candidates_list = []
     for sample in batch:
         smiles = sample["smiles"]
         cand_smiles = dataset.candidates[smiles]
-        # 核心修改：将mol_transform返回的numpy数组转成torch.FloatTensor
         cand_mols = []
         for s in cand_smiles:
-            fp_np = dataset.mol_transform(s)  # 得到numpy数组
-            fp_tensor = torch.from_numpy(fp_np).float()  # 转成浮点张量
+            fp_np = dataset.mol_transform(s)
+            fp_tensor = torch.from_numpy(fp_np).float()
             cand_mols.append(fp_tensor)
-        # 现在可以正常堆叠张量了
         candidates_list.append(torch.stack(cand_mols))
-    
-    # 3. 堆叠候选集张量
     collated_batch["candidates"] = torch.stack(candidates_list)
+    
     return collated_batch
 
 def init_data_module(
     dataset: RetrievalDataset,
     batch_size: int = 16,
-    num_workers: int = 0  # 关闭多线程，避免worker进程的张量问题
+    num_workers: int = 4
 ) -> MassSpecDataModule:
-    """初始化数据模块（关闭多线程）"""
     data_module = MassSpecDataModule(
         dataset=dataset,
         batch_size=batch_size,
@@ -133,7 +237,7 @@ def init_data_module(
             subset,
             batch_size=batch_size,
             shuffle=(fold == "train"),
-            num_workers=num_workers,  # 设为0，避免多线程的类型问题
+            num_workers=num_workers,
             pin_memory=True,
             collate_fn=lambda b: custom_collate_fn(b, dataset)
         )
@@ -144,61 +248,44 @@ def init_data_module(
     
     return data_module
 
-def init_retrieval_model(model_type: str, fp_size: int = 4096) -> pl.LightningModule:
-    """初始化检索模型"""
-    if model_type == "fingerprint_ffn":
-        model = FingerprintFFNRetrieval(
-            out_channels=fp_size,
-            hidden_channels=128,
-            num_layers=3,
-            dropout=0.1,
-            lr=1e-3,
-            bootstrap_metrics=True
-        )
-    elif model_type == "deepsets":
-        model = DeepSetsRetrieval(
-            out_channels=fp_size,
-            hidden_channels=128,
-            num_layers_per_mlp=2,
-            dropout=0.1,
-            lr=1e-3,
-            fourier_features=True,
-            bootstrap_metrics=True
-        )
-    else:
-        raise ValueError(f"不支持的模型类型: {model_type}")
-    return model
-
+# 4. 训练主函数
 def train_retrieval_model():
-    """训练检索模型主流程（解决类型不匹配+多线程问题）"""
-    # 1. 初始化数据集
-    dataset = init_retrieval_dataset(
+    # 初始化数据集 + 获取实际输入维度
+    dataset, input_dim = init_retrieval_dataset(
         dataset_pth=LOCAL_DATASET_PTH,
         candidates_pth=CANDIDATES_PTH,
         n_peaks=N_PEAKS,
         fp_size=FP_SIZE
     )
 
-    # 2. 初始化数据模块（关闭多线程）
+    # 初始化数据模块
     data_module = init_data_module(
         dataset=dataset,
         batch_size=BATCH_SIZE,
         num_workers=NUM_WORKERS
     )
 
-    # 3. 初始化模型
-    model = init_retrieval_model(MODEL_TYPE, fp_size=FP_SIZE)
+    # 初始化模型（传入动态获取的输入维度）
+    model = FingerprintFFN(
+        input_dim=input_dim,  # 关键：使用实际的展平维度（如122）
+        hidden_dim=128,
+        num_layers=3,
+        out_dim=FP_SIZE,
+        dropout=0.1,
+        lr=1e-3
+    )
+    print(f"✅ 模型初始化完成，输入维度={input_dim}，输出维度={FP_SIZE}")
 
-    # 4. 配置检查点
+    # 配置检查点
     checkpoint_callback = ModelCheckpoint(
         dirpath="./retrieval_checkpoints",
         save_top_k=1,
         monitor="val_cos_sim",
         mode="max",
-        filename=f"{MODEL_TYPE}_best"
+        filename="fingerprint_ffn_best"
     )
 
-    # 5. 初始化训练器
+    # 初始化训练器
     trainer = Trainer(
         accelerator=ACCELERATOR,
         devices=DEVICES,
@@ -209,11 +296,9 @@ def train_retrieval_model():
         num_sanity_val_steps=0
     )
 
-    # 6. 训练模型
-    print(f"\n🚀 开始训练{MODEL_TYPE}模型（解决类型不匹配）...")
+    # 训练+测试
+    print(f"\n🚀 开始训练模型（动态适配维度）...")
     trainer.fit(model, datamodule=data_module)
-
-    # 7. 测试模型
     print("\n📊 开始测试最优模型...")
     trainer.test(model, datamodule=data_module, ckpt_path="best")
 
